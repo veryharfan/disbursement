@@ -1,0 +1,973 @@
+openapi: 3.0.3
+
+info:
+  title: Disbursement API
+  version: "1.0.0"
+  description: |
+    API disbursement dengan idempotency, concurrency-safe approval, audit log, dan
+    structured logging.
+
+    Semua endpoint selain `/auth/*` dan `/health` membutuhkan header
+    `Authorization: Bearer <access_token>`.
+
+    Setiap response menyertakan header `X-Request-ID`. Nilainya diambil dari header
+    request bila client mengirimkannya dalam format UUID yang valid, dan digenerate
+    bila tidak.
+
+servers:
+  - url: http://localhost:8080
+    description: Local / docker compose
+
+tags:
+  - name: auth
+    description: Login, refresh, dan logout
+  - name: disbursements
+    description: Pembuatan dan pengelolaan disbursement
+  - name: audit
+    description: Audit log, hanya untuk superadmin
+  - name: system
+    description: Health check
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: Menukar username dan password dengan sepasang token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Login berhasil
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    $ref: "#/components/schemas/TokenPair"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          description: Username atau password salah
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error:
+                  code: INVALID_CREDENTIALS
+                  message: Username or password is incorrect
+
+  /auth/refresh:
+    post:
+      tags: [auth]
+      summary: Menukar refresh token dengan access token baru
+      description: |
+        Refresh token dirotasi: token yang dikirim langsung di-revoke dan client menerima
+        pasangan token baru.
+
+        Token yang sudah di-revoke lalu dipakai lagi dianggap sebagai indikasi pencurian.
+        Seluruh rantai rotasi (family) dari sesi login tersebut ikut di-revoke, sehingga
+        sesi itu mati untuk semua pihak.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshTokenRequest"
+      responses:
+        "200":
+          description: Token berhasil dirotasi
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: "#/components/schemas/TokenPair"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          description: Refresh token tidak valid, sudah dipakai, atau kadaluarsa
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error:
+                  code: INVALID_TOKEN
+                  message: Refresh token has already been used
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: Membatalkan refresh token
+      description: |
+        Idempoten: memanggil dua kali dengan token yang sama tetap mengembalikan `200`.
+
+        Access token yang sudah terbit tidak ikut dibatalkan dan tetap berlaku sampai
+        masa aktifnya habis (15 menit).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshTokenRequest"
+      responses:
+        "200":
+          description: Logout berhasil
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageEnvelope"
+              example:
+                success: true
+                data:
+                  message: Logged out
+        "400":
+          $ref: "#/components/responses/ValidationError"
+
+  /disbursements:
+    get:
+      tags: [disbursements]
+      summary: Daftar disbursement
+      description: |
+        Semua role dapat melihat seluruh disbursement, bukan hanya miliknya sendiri.
+        Disbursement yang sudah di-soft delete tidak pernah muncul.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit"
+        - name: search
+          in: query
+          description: Partial match pada recipient_name, case-insensitive
+          schema:
+            type: string
+          example: budi
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/DisbursementStatus"
+        - name: date_from
+          in: query
+          description: Batas bawah created_at, inklusif
+          schema:
+            type: string
+            format: date
+          example: "2026-06-01"
+        - name: date_to
+          in: query
+          description: Batas atas created_at, inklusif
+          schema:
+            type: string
+            format: date
+          example: "2026-06-30"
+        - name: sort_by
+          in: query
+          schema:
+            type: string
+            enum: [created_at, amount]
+            default: created_at
+        - name: sort_order
+          in: query
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: desc
+      responses:
+        "200":
+          description: Daftar disbursement beserta metadata pagination
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Disbursement"
+                  meta:
+                    $ref: "#/components/schemas/Meta"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    post:
+      tags: [disbursements]
+      summary: Membuat satu disbursement
+      description: |
+        Status awal selalu `PENDING`. `admin_fee` dihitung otomatis: `2500` bila
+        `amount < 5.000.000`, `5000` bila `amount >= 5.000.000`. `created_by` diambil
+        dari JWT.
+
+        Bila header `Idempotency-Key` disertakan dan key yang sama dikirim ulang dalam
+        24 jam dengan body yang sama, response yang tersimpan dikembalikan apa adanya
+        beserta header `X-Idempotent-Replayed: true`, tanpa membuat baris baru.
+
+        Key yang sama dengan body berbeda ditolak `409`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateDisbursementRequest"
+      responses:
+        "201":
+          description: |
+            Disbursement dibuat. Status ini juga dikembalikan pada replay, karena
+            response yang disimpan direplay apa adanya.
+          headers:
+            X-Idempotent-Replayed:
+              $ref: "#/components/headers/XIdempotentReplayed"
+            X-Request-ID:
+              $ref: "#/components/headers/XRequestID"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: "#/components/schemas/Disbursement"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Idempotency-Key sudah dipakai dengan body berbeda
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error:
+                  code: IDEMPOTENCY_KEY_REUSED
+                  message: This Idempotency-Key was already used with a different request body
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /disbursements/batch:
+    post:
+      tags: [disbursements]
+      summary: Membuat beberapa disbursement sekaligus
+      description: |
+        Maksimal 100 item per request. Partial success: item yang lolos validasi tetap
+        dibuat, item yang gagal dilaporkan per index. Status HTTP selalu `200` —
+        keberhasilan tiap item ada di dalam body.
+
+        `Idempotency-Key` berlaku untuk **seluruh batch**: hash dihitung dari
+        keseluruhan array, sehingga replay mengembalikan response yang sama persis,
+        termasuk item yang gagal.
+
+        Karena itu client tidak bisa mengirim ulang hanya item yang gagal memakai key
+        yang sama; body berbeda dengan key yang sama akan ditolak `409`. Item yang gagal
+        harus dikirim ulang dengan key baru.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchCreateRequest"
+      responses:
+        "200":
+          description: Batch diproses, hasil per item ada di dalam body
+          headers:
+            X-Idempotent-Replayed:
+              $ref: "#/components/headers/XIdempotentReplayed"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BatchItemResult"
+              example:
+                success: true
+                data:
+                  - index: 0
+                    success: true
+                    data:
+                      id: 019fdc99-3615-7eb4-89a3-73aaf9ee2b2a
+                      recipient_name: Budi Santoso
+                      amount: 1250000
+                      admin_fee: 2500
+                      status: PENDING
+                  - index: 1
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Request validation failed
+                      details:
+                        - field: amount
+                          message: must be at least 10000
+        "400":
+          description: Array kosong, lebih dari 100 item, atau body tidak dapat diparse
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: Idempotency-Key sudah dipakai dengan body berbeda
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /disbursements/{id}:
+    parameters:
+      - $ref: "#/components/parameters/DisbursementID"
+
+    get:
+      tags: [disbursements]
+      summary: Detail satu disbursement
+      responses:
+        "200":
+          description: Detail disbursement
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: "#/components/schemas/Disbursement"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+    delete:
+      tags: [disbursements]
+      summary: Menghapus disbursement (soft delete)
+      description: |
+        Hanya untuk `superadmin`, dan hanya untuk disbursement berstatus `PENDING`.
+
+        Data tidak dihapus dari database, hanya ditandai lewat kolom `deleted_at`.
+        Setelah dihapus, disbursement tidak lagi muncul di listing dan detailnya
+        mengembalikan `404`.
+      responses:
+        "200":
+          description: Disbursement dihapus
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageEnvelope"
+              example:
+                success: true
+                data:
+                  message: Disbursement deleted
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Disbursement sudah tidak berstatus PENDING
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error:
+                  code: DISBURSEMENT_NOT_PENDING
+                  message: Only PENDING disbursements can be deleted, this one is APPROVED
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /disbursements/{id}/status:
+    parameters:
+      - $ref: "#/components/parameters/DisbursementID"
+
+    patch:
+      tags: [disbursements]
+      summary: Menyetujui atau menolak disbursement
+      description: |
+        Hanya untuk `admin` dan `superadmin`. Disbursement yang sudah `APPROVED` atau
+        `REJECTED` tidak bisa diubah lagi.
+
+        Endpoint ini concurrency-safe: baris dikunci dengan `SELECT ... FOR UPDATE`,
+        sehingga dari dua request bersamaan hanya satu yang berhasil dan sisanya
+        menerima `409`.
+
+        `note` pada request disimpan ke kolom `admin_note`, tidak menimpa `note` milik
+        pembuat. Bila `note` tidak dikirim, nilai `admin_note` yang lama dipertahankan.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateStatusRequest"
+      responses:
+        "200":
+          description: Status berhasil diubah
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    $ref: "#/components/schemas/Disbursement"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Disbursement sudah final
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+              example:
+                success: false
+                error:
+                  code: DISBURSEMENT_ALREADY_FINALIZED
+                  message: Disbursement is already APPROVED and can no longer be changed
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /audit-logs:
+    get:
+      tags: [audit]
+      summary: Daftar audit log
+      description: |
+        Hanya untuk `superadmin`. Setiap perubahan pada disbursement (create, update
+        status, delete) tercatat di tabel terpisah.
+
+        `before` dan `after` hanya memuat field yang benar-benar berubah.
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit"
+        - name: entity_id
+          in: query
+          description: Menyaring berdasarkan disbursement tertentu
+          schema:
+            type: string
+            format: uuid
+        - name: action
+          in: query
+          schema:
+            $ref: "#/components/schemas/AuditAction"
+        - name: date_from
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          schema:
+            type: string
+            format: date
+      responses:
+        "200":
+          description: Daftar audit log
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditLog"
+                  meta:
+                    $ref: "#/components/schemas/Meta"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
+  /health:
+    get:
+      tags: [system]
+      summary: Status aplikasi dan database
+      security: []
+      responses:
+        "200":
+          description: Database dapat dijangkau
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthEnvelope"
+              example:
+                success: true
+                data:
+                  status: ok
+                  database: up
+        "503":
+          description: Database tidak dapat dijangkau
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthEnvelope"
+              example:
+                success: false
+                data:
+                  status: unavailable
+                  database: down
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token dari `/auth/login`, berlaku 15 menit
+
+  headers:
+    XRequestID:
+      description: Request ID yang sama dengan yang muncul di seluruh log request ini
+      schema:
+        type: string
+        format: uuid
+    XIdempotentReplayed:
+      description: Muncul bernilai `true` bila response berasal dari cache idempotency
+      schema:
+        type: string
+        enum: ["true"]
+    RetryAfter:
+      description: Detik hingga token rate limit berikutnya tersedia
+      schema:
+        type: integer
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    Limit:
+      name: limit
+      in: query
+      description: Nilai di atas 100 otomatis diturunkan ke 100
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+    DisbursementID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 019fdc99-3615-7eb4-89a3-73aaf9ee2b2a
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        UUID unik per request, berlaku 24 jam. Bila tidak dikirim, endpoint tetap
+        berfungsi normal tanpa jaminan idempotency.
+
+        Nilai yang bukan UUID ditolak `400` — bukan diabaikan — supaya client dengan
+        generator key yang rusak tidak mengira dirinya terlindungi dari duplikat.
+      schema:
+        type: string
+        format: uuid
+      example: 550e8400-e29b-41d4-a716-446655440000
+
+  schemas:
+    DisbursementStatus:
+      type: string
+      enum: [PENDING, APPROVED, REJECTED]
+
+    AuditAction:
+      type: string
+      enum: [created, status_changed, deleted]
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          example: admin
+        password:
+          type: string
+          format: password
+          example: admin123
+
+    RefreshTokenRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+
+    TokenPair:
+      type: object
+      properties:
+        access_token:
+          type: string
+        refresh_token:
+          type: string
+        token_type:
+          type: string
+          example: Bearer
+        expires_in:
+          type: integer
+          description: Masa berlaku access token dalam detik
+          example: 900
+
+    CreateDisbursementRequest:
+      type: object
+      required: [recipient_name, account_number, bank_code, amount]
+      properties:
+        recipient_name:
+          type: string
+          maxLength: 150
+          example: Budi Santoso
+        account_number:
+          type: string
+          minLength: 6
+          maxLength: 34
+          pattern: '^[0-9]+$'
+          example: "1234567890"
+        bank_code:
+          type: string
+          maxLength: 20
+          example: BCA
+        amount:
+          type: integer
+          format: int64
+          minimum: 10000
+          description: Dalam rupiah, bilangan bulat
+          example: 1250000
+        note:
+          type: string
+          nullable: true
+          example: Pembayaran supplier
+
+    BatchCreateRequest:
+      type: object
+      required: [disbursements]
+      properties:
+        disbursements:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/CreateDisbursementRequest"
+
+    UpdateStatusRequest:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [APPROVED, REJECTED]
+        note:
+          type: string
+          nullable: true
+          description: Disimpan ke `admin_note`. Bila tidak dikirim, nilai lama dipertahankan.
+          example: Sudah diverifikasi
+
+    Disbursement:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        recipient_name:
+          type: string
+        account_number:
+          type: string
+        bank_code:
+          type: string
+        amount:
+          type: integer
+          format: int64
+        admin_fee:
+          type: integer
+          format: int64
+          description: 2500 bila amount < 5.000.000, 5000 bila lebih besar atau sama
+        note:
+          type: string
+          nullable: true
+          description: Alasan dari pembuat, tidak berubah setelah dibuat
+        admin_note:
+          type: string
+          nullable: true
+          description: Catatan reviewer, hanya ditulis lewat PATCH /status
+        status:
+          $ref: "#/components/schemas/DisbursementStatus"
+        created_by:
+          type: string
+          format: uuid
+        approved_by:
+          type: string
+          format: uuid
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    BatchItemResult:
+      type: object
+      properties:
+        index:
+          type: integer
+          description: Posisi item pada array request
+        success:
+          type: boolean
+        data:
+          allOf:
+            - $ref: "#/components/schemas/Disbursement"
+          nullable: true
+          description: Ada bila success bernilai true
+        error:
+          allOf:
+            - $ref: "#/components/schemas/ErrorBody"
+          nullable: true
+          description: Ada bila success bernilai false
+
+    AuditLog:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        entity_id:
+          type: string
+          format: uuid
+        action:
+          $ref: "#/components/schemas/AuditAction"
+        actor:
+          type: string
+          description: Username pelaku, disimpan apa adanya agar tetap terbaca
+          example: admin
+        actor_id:
+          type: string
+          format: uuid
+          nullable: true
+        before:
+          type: object
+          nullable: true
+          additionalProperties: true
+          example:
+            status: PENDING
+        after:
+          type: object
+          nullable: true
+          additionalProperties: true
+          example:
+            status: APPROVED
+        created_at:
+          type: string
+          format: date-time
+          description: Waktu perubahan terjadi, bukan waktu baris audit ditulis
+
+    Meta:
+      type: object
+      properties:
+        page:
+          type: integer
+          example: 1
+        limit:
+          type: integer
+          example: 20
+        total:
+          type: integer
+          format: int64
+          example: 284
+        total_pages:
+          type: integer
+          example: 15
+
+    FieldError:
+      type: object
+      properties:
+        field:
+          type: string
+          example: amount
+        message:
+          type: string
+          example: must be at least 10000
+
+    ErrorBody:
+      type: object
+      properties:
+        code:
+          type: string
+          description: Kode machine-readable, dipakai client untuk bercabang
+          example: VALIDATION_ERROR
+        message:
+          type: string
+          example: Request validation failed
+        details:
+          type: array
+          description: Hanya muncul pada error validasi
+          items:
+            $ref: "#/components/schemas/FieldError"
+
+    ErrorEnvelope:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: false
+        error:
+          $ref: "#/components/schemas/ErrorBody"
+
+    MessageEnvelope:
+      type: object
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          properties:
+            message:
+              type: string
+
+    HealthEnvelope:
+      type: object
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          properties:
+            status:
+              type: string
+              enum: [ok, unavailable]
+            database:
+              type: string
+              enum: [up, down]
+
+  responses:
+    ValidationError:
+      description: Request tidak valid
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            success: false
+            error:
+              code: VALIDATION_ERROR
+              message: Request validation failed
+              details:
+                - field: amount
+                  message: must be at least 10000
+
+    Unauthorized:
+      description: Access token tidak ada, tidak valid, atau kadaluarsa
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            success: false
+            error:
+              code: INVALID_TOKEN
+              message: Access token is invalid or expired
+
+    Forbidden:
+      description: Role tidak berhak melakukan aksi ini
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            success: false
+            error:
+              code: FORBIDDEN
+              message: Your role is not allowed to perform this action
+
+    NotFound:
+      description: |
+        Disbursement tidak ditemukan. Disbursement yang sudah di-soft delete juga
+        mengembalikan `404`, bukan `410`, agar keberadaan datanya tidak bocor.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            success: false
+            error:
+              code: NOT_FOUND
+              message: Disbursement not found
+
+    RateLimited:
+      description: |
+        Melebihi batas rate limit per user. `POST /disbursements` dan
+        `POST /disbursements/batch` berbagi batas 30 req/menit; endpoint lain 120
+        req/menit, dengan bucket terpisah.
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            success: false
+            error:
+              code: RATE_LIMIT_EXCEEDED
+              message: Too many requests, please slow down

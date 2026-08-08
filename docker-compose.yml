@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:18.3-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: disbursement
+    ports:
+      - "5433:5432"
+    volumes:
+      # PostgreSQL 18 images keep data in a major-version subdirectory, so the
+      # mount goes one level up from the pre-18 /var/lib/postgresql/data.
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d disbursement"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_PORT: 8080
+      APP_ENV: development
+      LOG_LEVEL: info
+
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: disbursement
+      DB_SSLMODE: disable
+
+      JWT_SECRET: change-me-this-is-a-development-secret-only
+      JWT_ACCESS_TOKEN_TTL: 15m
+      JWT_REFRESH_TOKEN_TTL: 168h
+
+      IDEMPOTENCY_TTL: 24h
+
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_CREATE_PER_MINUTE: 30
+      RATE_LIMIT_STANDARD_PER_MINUTE: 120
+
+      CLEANUP_INTERVAL: 1h
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  postgres_data:
