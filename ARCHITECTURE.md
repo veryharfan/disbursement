@@ -6,7 +6,7 @@ Untuk memastikan request `POST /disbursements` yang dikirim client tidak terjadi
 
 Table `idempotency_keys`  juga menyimpan hash request body dan raw response body. Jika request lain menggunakan `Idempotency-Keys` yang sama dalam 24 jam berikutnya, akan dilakukan pengecekan ke table untuk mengembalikkan response yang sama jika hash request body nya juga sama. Namun jika request yang dikirim berbeda dengan `Idempotency-Key` yang sama maka akan mengembalikan status error 409 (Conflict).
 
-Untuk request yang dikirimkan secara bersamaan, lock mechanism berjalan dengan memanfaatkan sifat`UNIQUE` pada `PRIMARY KEY`. Pada saat terjadi conflict dalam `transaction` karena insert `Idempotency-Key` yang sama, connection yang mendapat `CONFLICT` akan menunggu hingga connection yang sukses selesai commit transaksi kemudian mengulangi proses insert. 
+Untuk request yang dikirimkan secara bersamaan, lock mechanism berjalan dengan memanfaatkan sifat`UNIQUE` pada `PRIMARY KEY`. Pada saat terjadi conflict dalam `transaction` karena insert `Idempotency-Key` yang sama, connection yang mendapat `CONFLICT` akan menunggu hingga connection yang sukses selesai commit transaksi kemudian melanjutkan resolusi dari proses `ON CONFLICT`. 
 
 ```
 INSERT ... 
